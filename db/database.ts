@@ -159,7 +159,8 @@ export async function initDatabase(): Promise<void> {
       | { default: SqlJsInit };
     const initSqlJs = typeof sqlJsMod === 'function' ? sqlJsMod : sqlJsMod.default;
     const SQL = await initSqlJs();
-    const existingBytes = fs.existsSync(DB_PATH) ? new Uint8Array(fs.readFileSync(DB_PATH)) : undefined;
+    const hasExistingDb = fs.existsSync(DB_PATH) && fs.statSync(DB_PATH).size > 0;
+    const existingBytes = hasExistingDb ? new Uint8Array(fs.readFileSync(DB_PATH)) : undefined;
     const sqlDb = new SQL.Database(existingBytes);
     opened = createSqlJsWrapper(sqlDb, DB_PATH);
   }
@@ -243,23 +244,32 @@ export function seedInitialData(): void {
 
   if (groupCount.count === 0) {
     const insertGroup = db.prepare(
-      'INSERT INTO profile_groups (id, name, description, created_at) VALUES (?, ?, ?, ?)',
+      'INSERT OR IGNORE INTO profile_groups (id, name, description, created_at) VALUES (?, ?, ?, ?)',
     );
     insertGroup.run('grp-ecom', 'E-Commerce Stores', 'Shopify & marketplace storefronts', now);
     insertGroup.run('grp-ads', 'Ad Accounts', 'Regional media buying workspaces', now);
     insertGroup.run('grp-qa', 'Localization QA', 'Regional testing & verification profiles', now);
   }
 
-  const settingsCount = db.prepare('SELECT COUNT(*) AS count FROM app_settings').get() as { count: number };
-  if (settingsCount.count === 0) {
-    const insertSetting = db.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?)');
-    insertSetting.run('theme', 'light');
-    insertSetting.run('uiLanguage', 'en');
-    insertSetting.run('strictLeakGuardDefault', 'true');
-  }
+  const insertSetting = db.prepare('INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)');
+  insertSetting.run('theme', 'light');
+  insertSetting.run('uiLanguage', 'en');
+  insertSetting.run('strictLeakGuardDefault', 'true');
 
   const profileCount = db.prepare('SELECT COUNT(*) AS count FROM profiles').get() as { count: number };
-  if (profileCount.count === 0) {
+  const seededRow = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'initialSeedDone'")
+    .get() as { value?: string } | undefined;
+  const userCount = (db.prepare('SELECT COUNT(*) AS count FROM users').get() as { count: number }).count;
+
+  if (profileCount.count === 0 && !seededRow && userCount === 0) {
+    const ensureGroup = db.prepare(
+      'INSERT OR IGNORE INTO profile_groups (id, name, description, created_at) VALUES (?, ?, ?, ?)',
+    );
+    ensureGroup.run('grp-ecom', 'E-Commerce Stores', 'Shopify & marketplace storefronts', now);
+    ensureGroup.run('grp-ads', 'Ad Accounts', 'Regional media buying workspaces', now);
+    ensureGroup.run('grp-qa', 'Localization QA', 'Regional testing & verification profiles', now);
+
     const insertProxy = db.prepare(
       `INSERT OR IGNORE INTO proxies (
         id, label, mode, host, port, username, password_secret,
@@ -589,11 +599,21 @@ export function seedInitialData(): void {
     ];
 
     for (const item of sampleProfiles) {
+      const groupExists = db
+        .prepare('SELECT id FROM profile_groups WHERE id = ?')
+        .get(item.groupId) as { id?: string } | undefined;
+      const fallbackGroup = (
+        db.prepare('SELECT id FROM profile_groups ORDER BY created_at ASC LIMIT 1').get() as
+          | { id?: string }
+          | undefined
+      )?.id;
+      const safeGroupId = groupExists?.id || fallbackGroup || 'grp-ecom';
+
       insertProfile.run(
         item.id,
         item.serial,
         item.name,
-        item.groupId,
+        safeGroupId,
         item.platform,
         item.notes,
         JSON.stringify(item.proxy),
@@ -612,6 +632,10 @@ export function seedInitialData(): void {
 
     recordActivity('SYSTEM_INIT', 'NexaBrowser', 'Workspace Ready', 'SQLite profile database initialized with 3 workspace profiles.');
   }
+
+  db.prepare(
+    "INSERT INTO app_settings (key, value) VALUES ('initialSeedDone', '1') ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+  ).run();
 }
 
 export function recordActivity(action: string, targetId: string, targetName: string, detail: string): void {

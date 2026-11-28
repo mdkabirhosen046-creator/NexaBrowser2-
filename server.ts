@@ -1174,6 +1174,25 @@ export async function startServer() {
     });
   });
 
+  function resolveValidGroupId(requestedGroupId?: string): string {
+    const candidate = (requestedGroupId || '').trim();
+    if (candidate) {
+      const found = db.prepare('SELECT id FROM profile_groups WHERE id = ?').get(candidate) as
+        | { id?: string }
+        | undefined;
+      if (found?.id) return found.id;
+    }
+    const first = db
+      .prepare('SELECT id FROM profile_groups ORDER BY created_at ASC LIMIT 1')
+      .get() as { id?: string } | undefined;
+    if (first?.id) return first.id;
+    const fallbackId = 'grp-ecom';
+    db.prepare(
+      'INSERT OR IGNORE INTO profile_groups (id, name, description, created_at) VALUES (?, ?, ?, ?)',
+    ).run(fallbackId, 'Default Workspace', 'Automatically created workspace group', new Date().toISOString());
+    return fallbackId;
+  }
+
   // Profile CRUD
   app.post('/api/profiles', requireAuth, (req, res) => {
     const body = req.body as Partial<BrowserProfile>;
@@ -1212,7 +1231,7 @@ export async function startServer() {
       id,
       serial,
       body.name.trim().slice(0, 120),
-      body.groupId || 'grp-ecom',
+      resolveValidGroupId(body.groupId),
       (body.platformAccount || 'General').slice(0, 80),
       (body.notes || '').slice(0, 1000),
       JSON.stringify(cleanProxy),
@@ -1263,7 +1282,7 @@ export async function startServer() {
       WHERE id = ?`,
     ).run(
       (body.name || existing.profile.name).trim().slice(0, 120),
-      body.groupId || existing.profile.groupId,
+      resolveValidGroupId(body.groupId || existing.profile.groupId),
       (body.platformAccount ?? existing.profile.platformAccount).slice(0, 80),
       (body.notes ?? existing.profile.notes).slice(0, 1000),
       JSON.stringify(cleanProxy),
@@ -1540,10 +1559,7 @@ export async function startServer() {
         password: '',
         hasPassword: false,
       } as ProxyConfig;
-      const groupExists = db
-        .prepare('SELECT id FROM profile_groups WHERE id = ?')
-        .get(item.groupId || 'grp-ecom');
-      const targetGroup = groupExists ? item.groupId : 'grp-ecom';
+      const targetGroup = resolveValidGroupId(item.groupId);
 
       const safeBookmarks = Array.isArray(item.bookmarks)
         ? item.bookmarks
