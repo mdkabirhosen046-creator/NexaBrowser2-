@@ -44,6 +44,7 @@ declare module 'electron' {
     clearAuthCache?(): Promise<void>;
     clearHostResolverCache?(): Promise<void>;
     preconnect?(options: { url: string; numSockets?: number }): void;
+    fetch?(input: string, init?: RequestInit): Promise<Response>;
     cookies?: {
       get(filter: { url?: string; name?: string }): Promise<Array<{ name: string; value: string }>>;
     };
@@ -65,8 +66,15 @@ declare module 'electron' {
     on(event: string, listener: (...args: unknown[]) => void): void;
     once(event: string, listener: (...args: unknown[]) => void): void;
     setMenu?(menu: unknown | null): void;
+    getContentSize(): [number, number];
+    contentView: {
+      addChildView(view: WebContentsView): void;
+      removeChildView(view: WebContentsView): void;
+    };
     webContents: {
       session?: Session;
+      loadURL(url: string): Promise<void>;
+      send(channel: string, ...args: unknown[]): void;
       setUserAgent(ua: string): void;
       setWebRTCIPHandlingPolicy(policy: string): void;
       setWindowOpenHandler(
@@ -81,6 +89,12 @@ declare module 'electron' {
       goBack?: () => void;
       goForward?: () => void;
       reload?: () => void;
+      stop?: () => void;
+      close?: () => void;
+      getURL?: () => string;
+      getTitle?: () => string;
+      isLoading?: () => boolean;
+      isDestroyed?: () => boolean;
       openDevTools?: (options?: { mode?: string }) => void;
       on(
         event: 'will-navigate',
@@ -107,6 +121,12 @@ declare module 'electron' {
       ): void;
       on(event: string, listener: (...args: unknown[]) => void): void;
     };
+  }
+
+  export class WebContentsView {
+    constructor(options?: { webPreferences?: BrowserWindowOptions['webPreferences'] });
+    webContents: BrowserWindow['webContents'];
+    setBounds(bounds: { x: number; y: number; width: number; height: number }): void;
   }
 
   export const app: {
@@ -138,6 +158,10 @@ declare module 'electron' {
         ...args: unknown[]
       ) => unknown,
     ): void;
+    on(
+      channel: string,
+      listener: (event: { sender?: { session?: Session } }, ...args: unknown[]) => void,
+    ): void;
   };
 
   export const contextBridge: {
@@ -146,6 +170,8 @@ declare module 'electron' {
 
   export const ipcRenderer: {
     invoke(channel: string, ...args: unknown[]): Promise<unknown>;
+    send(channel: string, ...args: unknown[]): void;
+    on(channel: string, listener: (event: unknown, ...args: unknown[]) => void): void;
   };
 
   export const webFrame: {

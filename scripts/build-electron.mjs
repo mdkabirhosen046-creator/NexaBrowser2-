@@ -21,6 +21,7 @@ async function main() {
       path.join(rootDir, 'electron', 'main.ts'),
       path.join(rootDir, 'electron', 'preload.ts'),
       path.join(rootDir, 'electron', 'profile-preload.ts'),
+      path.join(rootDir, 'electron', 'profile-chrome-preload.ts'),
     ],
     outdir: electronOutDir,
     bundle: true,

@@ -447,6 +447,20 @@ export default function App() {
     }
   };
 
+  const handleFocusProfileWindow = async (profile: BrowserProfile) => {
+    setActiveWorkspaceProfileId(profile.id);
+    if (window.nexaDesktop) {
+      try {
+        const config = JSON.parse(buildElectronLaunchConfig(profile));
+        await window.nexaDesktop.launchProfile(config);
+        return;
+      } catch {
+        // Fall back to workspace drawer only if native launch fails
+      }
+    }
+    setWorkspaceVisible(true);
+  };
+
   const handleOpenProfile = async (id: string) => {
     const res = await authFetch(`/api/profiles/${id}/open`, { method: 'POST' });
     if (res.ok) {
@@ -455,16 +469,7 @@ export default function App() {
         ...prev,
         profiles: prev.profiles.map((p) => (p.id === updated.id ? updated : p)),
       }));
-      setActiveWorkspaceProfileId(updated.id);
-      setWorkspaceVisible(true);
-      if (window.nexaDesktop) {
-        try {
-          const config = JSON.parse(buildElectronLaunchConfig(updated));
-          void window.nexaDesktop.launchProfile(config).catch(() => {});
-        } catch {
-          // Fall back to workspace drawer if native launch throws
-        }
-      }
+      await handleFocusProfileWindow(updated);
       void loadState();
     }
   };
@@ -595,7 +600,7 @@ export default function App() {
           state.profiles.find((p) => p.id === id)?.cookieStorage.partitionKey || '',
       }));
 
-    if (action === 'permanentDelete' && window.nexaDesktop) {
+    if ((action === 'permanentDelete' || action === 'close' || action === 'trash') && window.nexaDesktop) {
       await Promise.allSettled(ids.map((id) => window.nexaDesktop!.stopProfile(id)));
     }
 
@@ -627,7 +632,17 @@ export default function App() {
       await loadState();
       if (action === 'open' && ids.length > 0) {
         setActiveWorkspaceProfileId(ids[0]);
-        setWorkspaceVisible(true);
+        if (window.nexaDesktop) {
+          const targets = state.profiles.filter((p) => ids.includes(p.id));
+          await Promise.allSettled(
+            targets.map((profile) => {
+              const config = JSON.parse(buildElectronLaunchConfig(profile));
+              return window.nexaDesktop!.launchProfile(config);
+            }),
+          );
+        } else {
+          setWorkspaceVisible(true);
+        }
       }
     }
   };
@@ -1067,8 +1082,7 @@ export default function App() {
                   key={rp.id}
                   type="button"
                   onClick={() => {
-                    setActiveWorkspaceProfileId(rp.id);
-                    setWorkspaceVisible(true);
+                    void handleFocusProfileWindow(rp);
                   }}
                   className="flex h-8 w-full items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-left text-xs text-emerald-900 transition-colors hover:bg-emerald-100 dark:border-emerald-900/50 dark:bg-emerald-950/40 dark:text-emerald-200 dark:hover:bg-emerald-950/70"
                 >
@@ -1160,10 +1174,12 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  setActiveWorkspaceProfileId(
-                    activeWorkspaceProfileId || activeSessions[0].id,
-                  );
-                  setWorkspaceVisible(true);
+                  const target =
+                    activeSessions.find((p) => p.id === activeWorkspaceProfileId) ||
+                    activeSessions[0];
+                  if (target) {
+                    void handleFocusProfileWindow(target);
+                  }
                 }}
                 className="btn-3d inline-flex h-8 items-center rounded-lg border border-emerald-300 bg-emerald-50 px-3 text-xs font-medium text-emerald-800 hover:bg-emerald-100 whitespace-nowrap shrink-0 tabular-nums dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300"
               >

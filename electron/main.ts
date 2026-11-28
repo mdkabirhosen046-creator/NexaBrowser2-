@@ -4,9 +4,21 @@ import net from 'net';
 import path from 'path';
 import { spawn, type ChildProcess } from 'child_process';
 import { pathToFileURL } from 'url';
-import { app, BrowserWindow, dialog, ipcMain, Menu, screen, session } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  screen,
+  session,
+  WebContentsView,
+  type Session,
+} from 'electron';
 
 const currentDir = __dirname;
+const TOOLBAR_HEIGHT = 86;
+const INTERNAL_CHECK_ORIGIN = 'https://check.nexabrowser.internal';
+const INTERNAL_HOME_ORIGIN = 'https://home.nexabrowser.internal';
 
 interface HumanTypingOptions {
   minDelayMs?: number;
@@ -59,7 +71,34 @@ interface DesktopProfilePayload {
   startUrl?: string;
 }
 
-const activeProfileWindows = new Map<string, BrowserWindow>();
+interface ProfileTab {
+  id: string;
+  title: string;
+  url: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  isStartPage?: boolean;
+  isInternalCheck?: boolean;
+  failedUrl?: string;
+  view: WebContentsView;
+}
+
+interface ProfileBrowserController {
+  profileId: string;
+  payload: DesktopProfilePayload;
+  partition: string;
+  profileSession: Session;
+  encodedProfile: string;
+  safeStartUrl: string;
+  hasCustomStartUrl: boolean;
+  win: BrowserWindow;
+  tabs: ProfileTab[];
+  activeTabId: string;
+  attachedView: WebContentsView | null;
+}
+
+const activeProfileControllers = new Map<string, ProfileBrowserController>();
 const configuredPartitions = new Set<string>();
 const partitionPolicies = new Map<string, DesktopProfilePayload>();
 const activeSocksBridges = new Map<string, net.Server>();
@@ -377,31 +416,6 @@ function escapeHtml(input: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
-}
-
-function buildConnectingDataUrl(payload: DesktopProfilePayload, targetUrl: string): string {
-  const proxyLabel =
-    payload.proxy.mode !== 'direct' && payload.proxy.host && payload.proxy.port
-      ? `${payload.proxy.mode.toUpperCase()} ${payload.proxy.host}:${payload.proxy.port}`
-      : 'Direct Connection';
-  const html = `<!doctype html>
-<html><head><meta charset="utf-8"><title>Connecting — ${escapeHtml(payload.name)}</title>
-<style>
-  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b1120;color:#e2e8f0;font-family:system-ui,-apple-system,Segoe UI,sans-serif}
-  .card{max-width:460px;width:90%;padding:28px;border-radius:16px;background:#111827;border:1px solid #1e293b;box-shadow:0 20px 50px rgba(0,0,0,.45)}
-  .row{display:flex;align-items:center;gap:12px;margin-bottom:12px}
-  .spin{width:18px;height:18px;border:2.5px solid #334155;border-top-color:#3b82f6;border-radius:50%;animation:s .8s linear infinite}
-  @keyframes s{to{transform:rotate(360deg)}}
-  h1{font-size:15px;margin:0;font-weight:600;color:#f8fafc}
-  p{font-size:12.5px;margin:6px 0;color:#94a3b8;word-break:break-all}
-  .badge{display:inline-block;margin-top:8px;padding:4px 10px;border-radius:6px;background:#1e293b;color:#93c5fd;font-family:monospace;font-size:11.5px}
-</style></head>
-<body><div class="card">
-  <div class="row"><div class="spin"></div><h1>Opening ${escapeHtml(payload.name)} (${escapeHtml(payload.id)})</h1></div>
-  <p>Loading ${escapeHtml(targetUrl)}</p>
-  <div class="badge">${escapeHtml(proxyLabel)}</div>
-</div></body></html>`;
-  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
 }
 
 function buildErrorDataUrl(
@@ -729,10 +743,885 @@ function createSocks5HttpBridge(
   });
 }
 
+function formatProxySummary(payload: DesktopProfilePayload): string {
+  if (payload.proxy.mode !== 'direct' && payload.proxy.host && payload.proxy.port) {
+    return `${payload.proxy.mode.toUpperCase()} ${payload.proxy.host}:${payload.proxy.port}`;
+  }
+  return 'Direct';
+}
+
+function resolveOmniboxTarget(
+  rawInput: string,
+  strictLeakGuard?: boolean,
+):
+  | { kind: 'check' }
+  | { kind: 'home' }
+  | { kind: 'url'; url: string }
+  | { kind: 'blocked'; reason: string }
+  | null {
+  const trimmed = String(rawInput || '').trim();
+  if (!trimmed) return null;
+
+  const lower = trimmed.toLowerCase();
+  if (lower === 'nexa://check' || lower === 'nexa:check' || lower.startsWith(INTERNAL_CHECK_ORIGIN)) {
+    return { kind: 'check' };
+  }
+  if (
+    lower === 'nexa://home' ||
+    lower === 'nexa://newtab' ||
+    lower === 'nexa:home' ||
+    lower.startsWith(INTERNAL_HOME_ORIGIN)
+  ) {
+    return { kind: 'home' };
+  }
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    if (!isSafeHttpUrl(trimmed)) {
+      return { kind: 'blocked', reason: 'Unsupported URL format.' };
+    }
+    const parsed = new URL(trimmed);
+    if (strictLeakGuard !== false && isLocalPrivateHost(parsed.hostname)) {
+      return {
+        kind: 'blocked',
+        reason: 'Private or local network address blocked by Strict Leak Guard.',
+      };
+    }
+    return { kind: 'url', url: parsed.toString() };
+  }
+
+  // Domain-like input without spaces (e.g. youtube.com, facebook.com/login, ipinfo.io/json)
+  if (!/\s/.test(trimmed) && /^[^\s/]+\.[^\s/]{2,}(\/.*)?$/i.test(trimmed)) {
+    const candidate = `https://${trimmed}`;
+    if (isSafeHttpUrl(candidate)) {
+      const parsed = new URL(candidate);
+      if (strictLeakGuard !== false && isLocalPrivateHost(parsed.hostname)) {
+        return {
+          kind: 'blocked',
+          reason: 'Private or local network address blocked by Strict Leak Guard.',
+        };
+      }
+      return { kind: 'url', url: parsed.toString() };
+    }
+  }
+
+  // Anything else routes to Google Search inside the isolated profile proxy session
+  return {
+    kind: 'url',
+    url: `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`,
+  };
+}
+
+function buildBrowserChromeDataUrl(payload: DesktopProfilePayload): string {
+  const proxyLabel = formatProxySummary(payload);
+  const html = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>${escapeHtml(payload.name)} (${escapeHtml(payload.id)}) — NexaBrowser</title>
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;height:86px;overflow:hidden;background:#0b1120;color:#e2e8f0;font-family:system-ui,-apple-system,Segoe UI,sans-serif;user-select:none}
+  .chrome{display:flex;flex-direction:column;height:86px;border-bottom:1px solid #1e293b;background:#0b1120}
+  .tab-row{display:flex;align-items:center;gap:6px;height:36px;padding:4px 10px 0;background:#080d1a;border-bottom:1px solid #162033}
+  .tabs{display:flex;align-items:center;gap:4px;flex:1;min-width:0;overflow-x:auto;scrollbar-width:none}
+  .tabs::-webkit-scrollbar{display:none}
+  .tab{display:flex;align-items:center;gap:6px;max-width:210px;min-width:92px;height:28px;padding:0 8px 0 10px;border-radius:7px 7px 0 0;background:#111827;border:1px solid #1e293b;border-bottom:0;color:#94a3b8;font-size:12px;cursor:pointer;flex-shrink:0}
+  .tab:hover{background:#172033;color:#e2e8f0}
+  .tab.active{background:#162033;color:#f8fafc;border-color:#2b3b55;font-weight:600}
+  .tab-dot{width:7px;height:7px;border-radius:50%;background:#475569;flex-shrink:0}
+  .tab.loading .tab-dot{background:#3b82f6;animation:pulse .8s ease-in-out infinite}
+  .tab.active:not(.loading) .tab-dot{background:#10b981}
+  @keyframes pulse{0%,100%{opacity:.35}50%{opacity:1}}
+  .tab-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .tab-close{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border-radius:4px;border:0;background:transparent;color:#94a3b8;font-size:13px;line-height:1;cursor:pointer;padding:0;flex-shrink:0}
+  .tab-close:hover{background:#334155;color:#fff}
+  .new-tab-btn{width:26px;height:26px;border-radius:6px;border:1px solid #1e293b;background:#111827;color:#cbd5e1;font-size:16px;line-height:1;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
+  .new-tab-btn:hover{background:#1e293b;color:#fff}
+  .profile-pill{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 9px;border-radius:6px;background:#111827;border:1px solid #1e293b;color:#93c5fd;font-family:ui-monospace,Consolas,monospace;font-size:11px;white-space:nowrap;flex-shrink:0}
+  .nav-row{display:flex;align-items:center;gap:6px;height:50px;padding:0 10px;background:#0f172a}
+  .nav-btn{width:30px;height:30px;border-radius:7px;border:1px solid #1e293b;background:#111827;color:#cbd5e1;font-size:14px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
+  .nav-btn:hover:not(:disabled){background:#1e293b;color:#fff}
+  .nav-btn:disabled{opacity:.38;cursor:default}
+  .omnibox{display:flex;align-items:center;flex:1;min-width:140px;height:32px;border-radius:8px;border:1px solid #293548;background:#080d1a;padding:0 4px 0 10px;gap:6px}
+  .omnibox:focus-within{border-color:#3b82f6;box-shadow:0 0 0 2px rgba(59,130,246,.22)}
+  .omnibox input{flex:1;min-width:60px;height:100%;border:0;outline:0;background:transparent;color:#f8fafc;font-size:12.5px}
+  .omnibox input::placeholder{color:#64748b}
+  .go-btn{height:24px;padding:0 10px;border-radius:6px;border:0;background:#2563eb;color:#fff;font-size:11.5px;font-weight:600;cursor:pointer;flex-shrink:0}
+  .go-btn:hover{background:#1d4ed8}
+  .check-btn{height:30px;padding:0 11px;border-radius:7px;border:1px solid #059669;background:#064e3b;color:#6ee7b7;font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap;flex-shrink:0}
+  .check-btn:hover{background:#065f46;color:#ecfdf5}
+  .tools-btn{height:30px;padding:0 9px;border-radius:7px;border:1px solid #1e293b;background:#111827;color:#94a3b8;font-size:11.5px;cursor:pointer;white-space:nowrap;flex-shrink:0}
+  .tools-btn:hover{background:#1e293b;color:#e2e8f0}
+</style>
+</head>
+<body>
+<div class="chrome">
+  <div class="tab-row">
+    <div id="tabs" class="tabs"></div>
+    <button id="new-tab" class="new-tab-btn" type="button" title="New Tab (Ctrl+T)">+</button>
+    <div class="profile-pill" title="Isolated Profile & Proxy Tunnel">${escapeHtml(payload.id)} · ${escapeHtml(proxyLabel)}</div>
+  </div>
+  <div class="nav-row">
+    <button id="btn-back" class="nav-btn" type="button" title="Back">&#8592;</button>
+    <button id="btn-forward" class="nav-btn" type="button" title="Forward">&#8594;</button>
+    <button id="btn-reload" class="nav-btn" type="button" title="Reload / Stop">&#8635;</button>
+    <button id="btn-home" class="nav-btn" type="button" title="Home / Search">&#8962;</button>
+    <form id="omnibox-form" class="omnibox">
+      <input id="url-input" type="text" placeholder="Search Google or enter URL (e.g. youtube.com, shopify.com)..." autocomplete="off" spellcheck="false" />
+      <button class="go-btn" type="submit">Go</button>
+    </form>
+    <button id="btn-check" class="check-btn" type="button" title="Verify Proxy IP, Headers & Fingerprint inside this window">Check IP &amp; FP</button>
+    <button id="btn-devtools" class="tools-btn" type="button" title="Open Page DevTools">DevTools</button>
+  </div>
+</div>
+<script>
+(function(){
+  var bridge = window.nexaBrowserChrome;
+  if (!bridge) return;
+  var tabsEl = document.getElementById('tabs');
+  var newTabBtn = document.getElementById('new-tab');
+  var backBtn = document.getElementById('btn-back');
+  var fwdBtn = document.getElementById('btn-forward');
+  var reloadBtn = document.getElementById('btn-reload');
+  var homeBtn = document.getElementById('btn-home');
+  var formEl = document.getElementById('omnibox-form');
+  var urlInput = document.getElementById('url-input');
+  var checkBtn = document.getElementById('btn-check');
+  var devtoolsBtn = document.getElementById('btn-devtools');
+  var lastTabId = '';
+  var activeLoading = false;
+
+  function send(action) {
+    bridge.sendAction(action);
+  }
+
+  newTabBtn.addEventListener('click', function(){ send({ type: 'newTab' }); });
+  backBtn.addEventListener('click', function(){ send({ type: 'back' }); });
+  fwdBtn.addEventListener('click', function(){ send({ type: 'forward' }); });
+  reloadBtn.addEventListener('click', function(){ send({ type: activeLoading ? 'stop' : 'reload' }); });
+  homeBtn.addEventListener('click', function(){ send({ type: 'home' }); });
+  checkBtn.addEventListener('click', function(){ send({ type: 'check' }); });
+  devtoolsBtn.addEventListener('click', function(){ send({ type: 'devtools' }); });
+
+  formEl.addEventListener('submit', function(e){
+    e.preventDefault();
+    var q = (urlInput.value || '').trim();
+    if (!q) return;
+    urlInput.blur();
+    send({ type: 'go', input: q });
+  });
+
+  urlInput.addEventListener('focus', function(){
+    try { urlInput.select(); } catch(_) {}
+  });
+
+  window.addEventListener('keydown', function(e){
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'l') {
+      e.preventDefault();
+      urlInput.focus();
+      urlInput.select();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 't') {
+      e.preventDefault();
+      send({ type: 'newTab' });
+    }
+  });
+
+  bridge.onState(function(state){
+    if (!state || !Array.isArray(state.tabs)) return;
+    tabsEl.textContent = '';
+    var active = null;
+    for (var i = 0; i < state.tabs.length; i++) {
+      var t = state.tabs[i];
+      if (t.id === state.activeTabId) active = t;
+      var item = document.createElement('div');
+      item.className = 'tab' + (t.id === state.activeTabId ? ' active' : '') + (t.loading ? ' loading' : '');
+      item.title = t.title || t.url || 'New Tab';
+      (function(tabId){
+        item.addEventListener('click', function(){ send({ type: 'switchTab', tabId: tabId }); });
+      })(t.id);
+
+      var dot = document.createElement('span');
+      dot.className = 'tab-dot';
+      item.appendChild(dot);
+
+      var titleSpan = document.createElement('span');
+      titleSpan.className = 'tab-title';
+      titleSpan.textContent = t.title || 'New Tab';
+      item.appendChild(titleSpan);
+
+      var closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'tab-close';
+      closeBtn.textContent = '×';
+      closeBtn.title = 'Close Tab';
+      (function(tabId){
+        closeBtn.addEventListener('click', function(ev){
+          ev.stopPropagation();
+          send({ type: 'closeTab', tabId: tabId });
+        });
+      })(t.id);
+      item.appendChild(closeBtn);
+
+      tabsEl.appendChild(item);
+    }
+
+    if (active) {
+      backBtn.disabled = !active.canGoBack;
+      fwdBtn.disabled = !active.canGoForward;
+      activeLoading = Boolean(active.loading);
+      reloadBtn.innerHTML = activeLoading ? '&#10005;' : '&#8635;';
+      reloadBtn.title = activeLoading ? 'Stop Loading' : 'Reload Page';
+      var tabChanged = lastTabId !== active.id;
+      lastTabId = active.id;
+      if (tabChanged || document.activeElement !== urlInput) {
+        urlInput.value = active.displayUrl || '';
+      }
+    }
+  });
+
+  bridge.ready();
+})();
+</script>
+</body>
+</html>`;
+  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+}
+
+function buildStartPageDataUrl(payload: DesktopProfilePayload): string {
+  const proxyLabel = formatProxySummary(payload);
+  const resLabel = `${payload.screenWidth || 1280}×${payload.screenHeight || 800}`;
+  const html = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>New Tab — ${escapeHtml(payload.name)}</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;background:radial-gradient(circle at top,#13213d 0%,#090d16 62%);color:#e2e8f0;font-family:system-ui,-apple-system,Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;padding:24px}
+  .wrap{max-width:740px;width:100%}
+  .head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:22px}
+  .brand{font-size:22px;font-weight:700;color:#f8fafc;letter-spacing:-0.02em}
+  .sub{font-size:12.5px;color:#94a3b8;margin-top:4px}
+  .badges{display:flex;flex-wrap:wrap;gap:8px}
+  .badge{padding:5px 10px;border-radius:8px;background:#111a2e;border:1px solid #1e293b;font-family:ui-monospace,Consolas,monospace;font-size:11.5px;color:#93c5fd}
+  .search-card{padding:22px;border-radius:16px;background:#0f172a;border:1px solid #1e293b;box-shadow:0 20px 50px rgba(0,0,0,.4)}
+  form{display:flex;gap:10px}
+  input{flex:1;min-width:120px;height:44px;padding:0 14px;border-radius:10px;border:1px solid #334155;background:#080d1a;color:#f8fafc;font-size:14px;outline:none}
+  input:focus{border-color:#3b82f6;box-shadow:0 0 0 3px rgba(59,130,246,.2)}
+  button{height:44px;padding:0 20px;border-radius:10px;border:0;background:#2563eb;color:#fff;font-size:14px;font-weight:600;cursor:pointer}
+  button:hover{background:#1d4ed8}
+  .actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:16px}
+  .cta{display:inline-flex;align-items:center;gap:8px;padding:9px 14px;border-radius:9px;background:#064e3b;border:1px solid #059669;color:#a7f3d0;text-decoration:none;font-size:13px;font-weight:600}
+  .cta:hover{background:#065f46;color:#fff}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(145px,1fr));gap:10px;margin-top:18px}
+  .tile{display:block;padding:12px 14px;border-radius:11px;background:#111827;border:1px solid #1e293b;color:#e2e8f0;text-decoration:none;transition:border-color .15s,background .15s}
+  .tile:hover{background:#172136;border-color:#3b82f6}
+  .tile-title{font-size:13px;font-weight:600;color:#f8fafc}
+  .tile-url{font-size:11px;color:#64748b;margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <div>
+      <div class="brand">${escapeHtml(payload.name)} (${escapeHtml(payload.id)})</div>
+      <div class="sub">Isolated Chromium Session · Cookies, Cache &amp; Storage Separated</div>
+    </div>
+    <div class="badges">
+      <div class="badge">${escapeHtml(proxyLabel)}</div>
+      <div class="badge">${escapeHtml(payload.platform || 'Win32')} · ${escapeHtml(resLabel)}</div>
+      <div class="badge">WebRTC: ${escapeHtml(payload.webrtcMode)}</div>
+    </div>
+  </div>
+  <div class="search-card">
+    <form id="search-form">
+      <input id="q" type="text" placeholder="Search Google or enter any website URL (e.g. google.com, facebook.com)..." autofocus />
+      <button type="submit">Search / Go</button>
+    </form>
+    <div class="actions">
+      <a class="cta" href="${INTERNAL_CHECK_ORIGIN}/">Check Proxy IP &amp; Fingerprint</a>
+    </div>
+    <div class="grid">
+      <a class="tile" href="https://www.google.com"><div class="tile-title">Google</div><div class="tile-url">google.com</div></a>
+      <a class="tile" href="https://www.youtube.com"><div class="tile-title">YouTube</div><div class="tile-url">youtube.com</div></a>
+      <a class="tile" href="https://www.facebook.com"><div class="tile-title">Facebook</div><div class="tile-url">facebook.com</div></a>
+      <a class="tile" href="https://www.shopify.com"><div class="tile-title">Shopify</div><div class="tile-url">shopify.com</div></a>
+      <a class="tile" href="https://www.amazon.com"><div class="tile-title">Amazon</div><div class="tile-url">amazon.com</div></a>
+      <a class="tile" href="https://ipinfo.io/json"><div class="tile-title">IPInfo JSON</div><div class="tile-url">ipinfo.io/json</div></a>
+      <a class="tile" href="https://browserleaks.com/ip"><div class="tile-title">BrowserLeaks</div><div class="tile-url">browserleaks.com/ip</div></a>
+      <a class="tile" href="https://whoer.net/"><div class="tile-title">Whoer.net</div><div class="tile-url">whoer.net</div></a>
+    </div>
+  </div>
+</div>
+<script>
+document.getElementById('search-form').addEventListener('submit', function(e){
+  e.preventDefault();
+  var v = (document.getElementById('q').value || '').trim();
+  if (!v) return;
+  if (/^https?:\\/\\//i.test(v)) {
+    window.location.href = v;
+  } else if (!/\\s/.test(v) && /^[^\\s/]+\\.[^\\s/]{2,}(\\/.*)?$/i.test(v)) {
+    window.location.href = 'https://' + v;
+  } else {
+    window.location.href = 'https://www.google.com/search?q=' + encodeURIComponent(v);
+  }
+});
+</script>
+</body>
+</html>`;
+  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+}
+
+function buildCheckLoadingDataUrl(payload: DesktopProfilePayload): string {
+  const html = `<!doctype html>
+<html><head><meta charset="utf-8"><title>Checking IP & Fingerprint...</title>
+<style>
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b1120;color:#e2e8f0;font-family:system-ui,-apple-system,Segoe UI,sans-serif}
+  .card{max-width:460px;width:90%;padding:26px;border-radius:16px;background:#111827;border:1px solid #1e293b}
+  .row{display:flex;align-items:center;gap:12px}
+  .spin{width:18px;height:18px;border:2.5px solid #334155;border-top-color:#10b981;border-radius:50%;animation:s .8s linear infinite}
+  @keyframes s{to{transform:rotate(360deg)}}
+  h1{font-size:15px;margin:0;color:#f8fafc}
+  p{font-size:12.5px;margin:10px 0 0;color:#94a3b8}
+</style></head>
+<body><div class="card">
+  <div class="row"><div class="spin"></div><h1>Checking Proxy IP, Headers &amp; Fingerprint...</h1></div>
+  <p>Running live request through ${escapeHtml(payload.name)} (${escapeHtml(formatProxySummary(payload))})</p>
+</div></body></html>`;
+  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+}
+
+interface LiveAuditReport {
+  ok: boolean;
+  error?: string;
+  latencyMs: number;
+  ip?: string;
+  country?: string;
+  region?: string;
+  city?: string;
+  isp?: string;
+  asn?: string;
+  exitTimezone?: string;
+  sentUserAgent?: string;
+  sentAcceptLanguage?: string;
+  sentDnt?: string;
+}
+
+function buildCheckReportDataUrl(payload: DesktopProfilePayload, report: LiveAuditReport): string {
+  const proxyLabel = formatProxySummary(payload);
+  const statusBg = report.ok ? '#064e3b' : '#450a0a';
+  const statusBorder = report.ok ? '#059669' : '#dc2626';
+  const statusText = report.ok
+    ? `Live Tunnel Verified (${report.latencyMs} ms)`
+    : `Proxy / Network Check Failed (${report.error || 'Unable to connect'})`;
+
+  const html = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>IP & Fingerprint Audit — ${escapeHtml(payload.name)}</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;background:#090d16;color:#e2e8f0;font-family:system-ui,-apple-system,Segoe UI,sans-serif;padding:24px}
+  .wrap{max-width:920px;margin:0 auto}
+  .top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px}
+  h1{margin:0;font-size:20px;color:#f8fafc}
+  .status{padding:7px 12px;border-radius:8px;background:${statusBg};border:1px solid ${statusBorder};font-size:12.5px;font-weight:600;color:#f8fafc}
+  .actions{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px}
+  .btn{padding:8px 13px;border-radius:8px;background:#1e293b;border:1px solid #334155;color:#e2e8f0;text-decoration:none;font-size:12.5px;font-weight:600}
+  .btn:hover{background:#334155;color:#fff}
+  .btn.primary{background:#2563eb;border-color:#2563eb;color:#fff}
+  .btn.primary:hover{background:#1d4ed8}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:14px}
+  .card{padding:16px;border-radius:13px;background:#0f172a;border:1px solid #1e293b}
+  .card h2{margin:0 0 12px;font-size:13.5px;text-transform:uppercase;letter-spacing:.04em;color:#93c5fd}
+  .kv{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px solid #162033;font-size:12.5px}
+  .kv:last-child{border-bottom:0}
+  .k{color:#94a3b8;flex-shrink:0}
+  .v{color:#f8fafc;font-family:ui-monospace,Consolas,monospace;text-align:right;word-break:break-all}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <h1>${escapeHtml(payload.name)} (${escapeHtml(payload.id)}) — Live Check</h1>
+    <div class="status">${escapeHtml(statusText)}</div>
+  </div>
+  <div class="actions">
+    <a class="btn primary" href="${INTERNAL_CHECK_ORIGIN}/">Re-run Check</a>
+    <a class="btn" href="${INTERNAL_HOME_ORIGIN}/">New Tab / Search</a>
+    <a class="btn" href="https://browserleaks.com/ip">BrowserLeaks IP</a>
+    <a class="btn" href="https://browserleaks.com/webrtc">BrowserLeaks WebRTC</a>
+    <a class="btn" href="https://whoer.net/">Whoer.net</a>
+  </div>
+  <div class="grid">
+    <div class="card">
+      <h2>Proxy &amp; Exit IP</h2>
+      <div class="kv"><span class="k">Proxy Route</span><span class="v">${escapeHtml(proxyLabel)}</span></div>
+      <div class="kv"><span class="k">Public Exit IP</span><span class="v">${escapeHtml(report.ip || 'Unavailable')}</span></div>
+      <div class="kv"><span class="k">Location</span><span class="v">${escapeHtml([report.city, report.region, report.country].filter(Boolean).join(', ') || 'Unknown')}</span></div>
+      <div class="kv"><span class="k">ISP / ASN</span><span class="v">${escapeHtml([report.isp, report.asn].filter(Boolean).join(' · ') || 'Unknown')}</span></div>
+      <div class="kv"><span class="k">Exit Timezone</span><span class="v">${escapeHtml(report.exitTimezone || 'Unknown')}</span></div>
+      <div class="kv"><span class="k">Profile Timezone</span><span class="v">${escapeHtml(payload.timezone || 'Auto')}</span></div>
+    </div>
+    <div class="card">
+      <h2>Sent Request Headers</h2>
+      <div class="kv"><span class="k">User-Agent</span><span class="v">${escapeHtml(report.sentUserAgent || payload.userAgent || 'Default')}</span></div>
+      <div class="kv"><span class="k">Accept-Language</span><span class="v">${escapeHtml(report.sentAcceptLanguage || payload.acceptLanguage || 'Default')}</span></div>
+      <div class="kv"><span class="k">DNT Header</span><span class="v">${escapeHtml(report.sentDnt || payload.doNotTrack || 'unspecified')}</span></div>
+      <div class="kv"><span class="k">Session Partition</span><span class="v">${escapeHtml(payload.partitionKey)}</span></div>
+    </div>
+    <div class="card">
+      <h2>Fingerprint &amp; Anti-Leak</h2>
+      <div class="kv"><span class="k">Platform / Screen</span><span class="v">${escapeHtml(payload.platform || 'Win32')} · ${escapeHtml(String(payload.screenWidth))}×${escapeHtml(String(payload.screenHeight))} @${escapeHtml(String(payload.devicePixelRatio || 1))}x</span></div>
+      <div class="kv"><span class="k">CPU / RAM</span><span class="v">${escapeHtml(String(payload.hardwareConcurrency || 8))} cores · ${escapeHtml(String(payload.deviceMemory || 8))} GB</span></div>
+      <div class="kv"><span class="k">WebGL Vendor</span><span class="v">${escapeHtml(payload.webglVendor || 'Auto')}</span></div>
+      <div class="kv"><span class="k">WebGL Renderer</span><span class="v">${escapeHtml(payload.webglRenderer || 'Auto')}</span></div>
+      <div class="kv"><span class="k">Canvas / Audio</span><span class="v">${escapeHtml(payload.canvasMode || 'noise')} / ${escapeHtml(payload.audioMode || 'noise')}</span></div>
+      <div class="kv"><span class="k">WebRTC / Geo</span><span class="v">${escapeHtml(payload.webrtcMode)} · ${escapeHtml(payload.geoPermission)}</span></div>
+      <div class="kv"><span class="k">Strict Leak Guard</span><span class="v">${payload.strictLeakGuard !== false ? 'Enabled' : 'Relaxed'}</span></div>
+    </div>
+  </div>
+</div>
+</body>
+</html>`;
+  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+}
+
+async function fetchJsonWithSession(
+  profileSession: Session,
+  url: string,
+  timeoutMs = 10000,
+): Promise<Record<string, unknown>> {
+  if (!profileSession.fetch) {
+    throw new Error('Electron session.fetch is unavailable');
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await profileSession.fetch(url, {
+      method: 'GET',
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return (await res.json()) as Record<string, unknown>;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function getActiveTab(controller: ProfileBrowserController): ProfileTab | undefined {
+  return controller.tabs.find((t) => t.id === controller.activeTabId) || controller.tabs[0];
+}
+
+function syncActiveViewBounds(controller: ProfileBrowserController): void {
+  if (controller.win.isDestroyed()) return;
+  const activeTab = getActiveTab(controller);
+  if (!activeTab) return;
+  const [cw, ch] = controller.win.getContentSize();
+  activeTab.view.setBounds({
+    x: 0,
+    y: TOOLBAR_HEIGHT,
+    width: Math.max(240, cw),
+    height: Math.max(120, ch - TOOLBAR_HEIGHT),
+  });
+}
+
+function pushChromeState(controller: ProfileBrowserController): void {
+  if (controller.win.isDestroyed() || controller.win.webContents.isDestroyed?.()) return;
+  const state = {
+    profileId: controller.profileId,
+    activeTabId: controller.activeTabId,
+    tabs: controller.tabs.map((t) => ({
+      id: t.id,
+      title: t.title || 'New Tab',
+      displayUrl: t.isStartPage ? '' : t.isInternalCheck ? 'nexa://check' : t.url || '',
+      loading: t.loading,
+      canGoBack: t.canGoBack,
+      canGoForward: t.canGoForward,
+    })),
+  };
+  try {
+    controller.win.webContents.send('nexa:chrome-state', state);
+  } catch {
+    // Ignore sends during window teardown
+  }
+}
+
+function activateProfileTab(controller: ProfileBrowserController, tabId: string): void {
+  if (controller.win.isDestroyed()) return;
+  const target = controller.tabs.find((t) => t.id === tabId);
+  if (!target) return;
+
+  if (controller.attachedView && controller.attachedView !== target.view) {
+    try {
+      controller.win.contentView.removeChildView(controller.attachedView);
+    } catch {
+      // Ignore if already detached
+    }
+  }
+  if (controller.attachedView !== target.view) {
+    controller.win.contentView.addChildView(target.view);
+    controller.attachedView = target.view;
+  }
+
+  controller.activeTabId = target.id;
+  syncActiveViewBounds(controller);
+  pushChromeState(controller);
+}
+
+function openStartPageInTab(controller: ProfileBrowserController, tab: ProfileTab): void {
+  tab.isStartPage = true;
+  tab.isInternalCheck = false;
+  tab.failedUrl = undefined;
+  tab.url = 'nexa://home';
+  tab.title = 'New Tab';
+  tab.loading = false;
+  pushChromeState(controller);
+  void tab.view.webContents.loadURL(buildStartPageDataUrl(controller.payload)).catch(() => {});
+}
+
+async function runLiveProfileCheck(
+  controller: ProfileBrowserController,
+  tab: ProfileTab,
+): Promise<void> {
+  if (controller.win.isDestroyed() || tab.view.webContents.isDestroyed?.()) return;
+  tab.isInternalCheck = true;
+  tab.isStartPage = false;
+  tab.failedUrl = undefined;
+  tab.url = 'nexa://check';
+  tab.title = 'Checking IP & Fingerprint...';
+  tab.loading = true;
+  pushChromeState(controller);
+  await tab.view.webContents.loadURL(buildCheckLoadingDataUrl(controller.payload)).catch(() => {});
+
+  const started = Date.now();
+  const report: LiveAuditReport = { ok: false, latencyMs: 0 };
+
+  try {
+    const [geoRes, echoRes] = await Promise.allSettled([
+      fetchJsonWithSession(controller.profileSession, 'https://ipwho.is/', 10000),
+      fetchJsonWithSession(controller.profileSession, 'https://httpbin.org/anything', 10000),
+    ]);
+
+    let geoData: Record<string, unknown> | null = null;
+    if (geoRes.status === 'fulfilled' && geoRes.value.success !== false && geoRes.value.ip) {
+      geoData = geoRes.value;
+    } else {
+      try {
+        geoData = await fetchJsonWithSession(controller.profileSession, 'https://ipinfo.io/json', 10000);
+      } catch {
+        // Ignore fallback failure; checked below
+      }
+    }
+
+    const echoData = echoRes.status === 'fulfilled' ? echoRes.value : null;
+    const headersObj =
+      echoData && typeof echoData.headers === 'object' && echoData.headers
+        ? (echoData.headers as Record<string, unknown>)
+        : {};
+
+    const connObj =
+      geoData && typeof geoData.connection === 'object' && geoData.connection
+        ? (geoData.connection as Record<string, unknown>)
+        : null;
+    const tzObj =
+      geoData && typeof geoData.timezone === 'object' && geoData.timezone
+        ? (geoData.timezone as Record<string, unknown>)
+        : null;
+
+    const ipValue =
+      (geoData && typeof geoData.ip === 'string' && geoData.ip) ||
+      (echoData && typeof echoData.origin === 'string' && echoData.origin.split(',')[0].trim()) ||
+      '';
+
+    report.latencyMs = Date.now() - started;
+    if (ipValue) {
+      report.ok = true;
+      report.ip = ipValue;
+      report.country =
+        (geoData && typeof geoData.country === 'string' ? geoData.country : '') || '';
+      report.region =
+        (geoData && typeof geoData.region === 'string' ? geoData.region : '') || '';
+      report.city = (geoData && typeof geoData.city === 'string' ? geoData.city : '') || '';
+      report.isp =
+        (connObj && typeof connObj.isp === 'string' ? connObj.isp : '') ||
+        (geoData && typeof geoData.org === 'string' ? geoData.org : '') ||
+        '';
+      report.asn =
+        connObj && connObj.asn !== undefined && connObj.asn !== null ? `AS${connObj.asn}` : '';
+      report.exitTimezone =
+        (tzObj && typeof tzObj.id === 'string' ? tzObj.id : '') ||
+        (geoData && typeof geoData.timezone === 'string' ? geoData.timezone : '') ||
+        '';
+      report.sentUserAgent =
+        typeof headersObj['User-Agent'] === 'string' ? headersObj['User-Agent'] : undefined;
+      report.sentAcceptLanguage =
+        typeof headersObj['Accept-Language'] === 'string'
+          ? headersObj['Accept-Language']
+          : undefined;
+      report.sentDnt = typeof headersObj['Dnt'] === 'string' ? headersObj['Dnt'] : undefined;
+    } else {
+      const firstErr =
+        geoRes.status === 'rejected'
+          ? geoRes.reason instanceof Error
+            ? geoRes.reason.message
+            : String(geoRes.reason)
+          : echoRes.status === 'rejected'
+            ? echoRes.reason instanceof Error
+              ? echoRes.reason.message
+              : String(echoRes.reason)
+            : 'No response from IP verification endpoints';
+      report.error = firstErr;
+    }
+  } catch (err) {
+    report.latencyMs = Date.now() - started;
+    report.error = err instanceof Error ? err.message : String(err);
+  }
+
+  if (controller.win.isDestroyed() || tab.view.webContents.isDestroyed?.()) return;
+  tab.isInternalCheck = true;
+  tab.isStartPage = false;
+  tab.url = 'nexa://check';
+  tab.title = report.ok ? `IP Check · ${report.ip}` : 'IP Check Failed';
+  tab.loading = false;
+  pushChromeState(controller);
+  await tab.view.webContents
+    .loadURL(buildCheckReportDataUrl(controller.payload, report))
+    .catch(() => {});
+}
+
+function navigateTabToUrl(controller: ProfileBrowserController, tab: ProfileTab, targetUrl: string): void {
+  tab.isStartPage = false;
+  tab.isInternalCheck = false;
+  tab.failedUrl = undefined;
+  tab.url = targetUrl;
+  tab.loading = true;
+  pushChromeState(controller);
+  controller.profileSession.preconnect?.({ url: targetUrl, numSockets: 2 });
+  void tab.view.webContents.loadURL(targetUrl).catch(() => {});
+}
+
+function createProfileTab(
+  controller: ProfileBrowserController,
+  initialTarget: string,
+  makeActive = true,
+): ProfileTab {
+  const { payload, partition, encodedProfile } = controller;
+  const view = new WebContentsView({
+    webPreferences: {
+      partition,
+      preload: resolvePreloadScript('profile-preload'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+      additionalArguments: [`--nexa-profile=${encodedProfile}`],
+    },
+  });
+
+  const wc = view.webContents;
+  if (payload.userAgent) {
+    wc.setUserAgent(payload.userAgent);
+  }
+
+  if (payload.webrtcMode === 'disabled' || payload.webrtcMode === 'disable_udp') {
+    wc.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+  } else if (payload.webrtcMode === 'forward') {
+    wc.setWebRTCIPHandlingPolicy('default_public_interface_only');
+  } else {
+    wc.setWebRTCIPHandlingPolicy('default');
+  }
+
+  const tab: ProfileTab = {
+    id: `tab-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    title: 'New Tab',
+    url: initialTarget,
+    loading: false,
+    canGoBack: false,
+    canGoForward: false,
+    view,
+  };
+
+  // Open target=_blank links as new tabs inside the SAME window instead of bare popup windows
+  wc.setWindowOpenHandler(({ url }) => {
+    if (!isSafeHttpUrl(url)) return { action: 'deny' };
+    try {
+      if (payload.strictLeakGuard !== false && isLocalPrivateHost(new URL(url).hostname)) {
+        return { action: 'deny' };
+      }
+    } catch {
+      return { action: 'deny' };
+    }
+    setImmediate(() => {
+      if (!controller.win.isDestroyed()) {
+        createProfileTab(controller, url, true);
+      }
+    });
+    return { action: 'deny' };
+  });
+
+  wc.on('will-navigate', (event, targetUrl) => {
+    if (targetUrl.startsWith(INTERNAL_CHECK_ORIGIN) || targetUrl === 'nexa://check') {
+      event.preventDefault();
+      void runLiveProfileCheck(controller, tab);
+      return;
+    }
+    if (targetUrl.startsWith(INTERNAL_HOME_ORIGIN) || targetUrl === 'nexa://home') {
+      event.preventDefault();
+      openStartPageInTab(controller, tab);
+      return;
+    }
+    if (targetUrl.startsWith('data:text/html')) {
+      return;
+    }
+    if (!isSafeHttpUrl(targetUrl)) {
+      event.preventDefault();
+      return;
+    }
+    if (payload.strictLeakGuard !== false && isLocalPrivateHost(new URL(targetUrl).hostname)) {
+      event.preventDefault();
+    }
+  });
+
+  const proxyAuthAttempts = new Map<string, number>();
+  wc.on('login', (event, details, authInfo, callback) => {
+    if (authInfo.isProxy && payload.proxy.username) {
+      event.preventDefault();
+      const attemptKey = `${details?.url || ''}:${authInfo.host || ''}:${authInfo.port || ''}`;
+      const count = (proxyAuthAttempts.get(attemptKey) || 0) + 1;
+      proxyAuthAttempts.set(attemptKey, count);
+      if (count > 2) {
+        callback();
+        return;
+      }
+      callback(payload.proxy.username, payload.proxy.password || '');
+    }
+  });
+
+  const refreshHistoryFlags = () => {
+    tab.canGoBack = Boolean(wc.canGoBack?.());
+    tab.canGoForward = Boolean(wc.canGoForward?.());
+  };
+
+  wc.on('did-start-loading', () => {
+    tab.loading = true;
+    refreshHistoryFlags();
+    pushChromeState(controller);
+  });
+
+  wc.on('did-stop-loading', () => {
+    tab.loading = false;
+    refreshHistoryFlags();
+    pushChromeState(controller);
+  });
+
+  wc.on('page-title-updated', (_event, title) => {
+    const cleanTitle = String(title || '').trim();
+    if (cleanTitle && !tab.isStartPage && !tab.isInternalCheck) {
+      tab.title = cleanTitle;
+      pushChromeState(controller);
+    }
+  });
+
+  wc.on('did-navigate', (_event, navUrl) => {
+    const urlStr = String(navUrl || '');
+    if (!urlStr.startsWith('data:')) {
+      tab.isStartPage = false;
+      tab.isInternalCheck = false;
+      tab.failedUrl = undefined;
+      tab.url = urlStr;
+    }
+    refreshHistoryFlags();
+    pushChromeState(controller);
+  });
+
+  wc.on('did-navigate-in-page', (_event, navUrl) => {
+    const urlStr = String(navUrl || '');
+    if (urlStr && !urlStr.startsWith('data:')) {
+      tab.url = urlStr;
+    }
+    refreshHistoryFlags();
+    pushChromeState(controller);
+  });
+
+  wc.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3) return;
+    if (validatedURL && validatedURL.startsWith('data:')) return;
+    if (controller.win.isDestroyed() || wc.isDestroyed?.()) return;
+    const failedUrl = validatedURL || tab.url || controller.safeStartUrl;
+    tab.isStartPage = false;
+    tab.isInternalCheck = false;
+    tab.failedUrl = failedUrl;
+    tab.url = failedUrl;
+    tab.title = `Error (${errorCode})`;
+    tab.loading = false;
+    refreshHistoryFlags();
+    pushChromeState(controller);
+    const errPage = buildErrorDataUrl(payload, failedUrl, errorCode, errorDescription);
+    void wc.loadURL(errPage).catch(() => {});
+  });
+
+  controller.tabs.push(tab);
+  if (makeActive) {
+    activateProfileTab(controller, tab.id);
+  }
+
+  if (initialTarget === 'nexa://check') {
+    void runLiveProfileCheck(controller, tab);
+  } else if (initialTarget === 'nexa://home') {
+    openStartPageInTab(controller, tab);
+  } else if (isSafeHttpUrl(initialTarget)) {
+    navigateTabToUrl(controller, tab, initialTarget);
+  } else {
+    openStartPageInTab(controller, tab);
+  }
+
+  return tab;
+}
+
+function closeProfileTab(controller: ProfileBrowserController, tabId: string): void {
+  const idx = controller.tabs.findIndex((t) => t.id === tabId);
+  if (idx === -1) return;
+
+  if (controller.tabs.length === 1) {
+    openStartPageInTab(controller, controller.tabs[0]);
+    return;
+  }
+
+  const [removed] = controller.tabs.splice(idx, 1);
+  if (controller.attachedView === removed.view) {
+    try {
+      controller.win.contentView.removeChildView(removed.view);
+    } catch {
+      // Ignore
+    }
+    controller.attachedView = null;
+  }
+  try {
+    removed.view.webContents.close?.();
+  } catch {
+    // Ignore close errors
+  }
+
+  if (controller.activeTabId === tabId) {
+    const nextTab = controller.tabs[Math.min(idx, controller.tabs.length - 1)];
+    if (nextTab) {
+      activateProfileTab(controller, nextTab.id);
+    }
+  } else {
+    pushChromeState(controller);
+  }
+}
+
 async function launchIsolatedChromiumProfile(payload: DesktopProfilePayload) {
-  const existing = activeProfileWindows.get(payload.id);
-  if (existing && !existing.isDestroyed()) {
-    existing.focus();
+  const existing = activeProfileControllers.get(payload.id);
+  if (existing && !existing.win.isDestroyed()) {
+    if (existing.win.isMinimized()) existing.win.restore();
+    existing.win.focus();
     return { ok: true, reused: true, partition: payload.partitionKey };
   }
 
@@ -833,190 +1722,129 @@ async function launchIsolatedChromiumProfile(payload: DesktopProfilePayload) {
   ).toString('base64');
 
   const workArea = screen.getPrimaryDisplay().workAreaSize;
-  const winW = Math.min(Math.max(payload.screenWidth || 1280, 480), workArea.width - 20);
-  const winH = Math.min(Math.max(payload.screenHeight || 800, 520), workArea.height - 20);
+  const winW = Math.min(Math.max(payload.screenWidth || 1280, 720), workArea.width - 20);
+  const winH = Math.min(Math.max((payload.screenHeight || 800) + TOOLBAR_HEIGHT, 600), workArea.height - 20);
 
   const profileWin = new BrowserWindow({
     width: winW,
     height: winH,
+    minWidth: 640,
+    minHeight: 460,
     center: true,
     title: `${payload.name} (${payload.id}) — NexaBrowser`,
     backgroundColor: '#0b1120',
     webPreferences: {
-      partition,
-      preload: resolvePreloadScript('profile-preload'),
+      preload: resolvePreloadScript('profile-chrome-preload'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
       backgroundThrottling: false,
-      additionalArguments: [`--nexa-profile=${encodedProfile}`],
+      additionalArguments: [`--nexa-chrome-id=${payload.id}`],
     },
   });
 
-  if (payload.userAgent) {
-    profileWin.webContents.setUserAgent(payload.userAgent);
-  }
+  // Hide legacy OS menu bar so users get a full modern browser toolbar inside the window
+  profileWin.setMenu?.(null);
 
-  // Documented Electron WebRTC IP handling policy
-  if (payload.webrtcMode === 'disabled' || payload.webrtcMode === 'disable_udp') {
-    profileWin.webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
-  } else if (payload.webrtcMode === 'forward') {
-    profileWin.webContents.setWebRTCIPHandlingPolicy('default_public_interface_only');
-  } else {
-    profileWin.webContents.setWebRTCIPHandlingPolicy('default');
-  }
-
-  // Restrict popups and navigation schemes inside isolated profile windows
-  profileWin.webContents.setWindowOpenHandler(({ url }) => {
-    if (!isSafeHttpUrl(url)) return { action: 'deny' };
-    if (payload.strictLeakGuard !== false && isLocalPrivateHost(new URL(url).hostname)) {
-      return { action: 'deny' };
-    }
-    return { action: 'allow' };
-  });
+  // Lock the top chrome shell strictly to its data: UI
+  profileWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   profileWin.webContents.on('will-navigate', (event, targetUrl) => {
-    if (!isSafeHttpUrl(targetUrl)) {
-      event.preventDefault();
-      return;
-    }
-    if (payload.strictLeakGuard !== false && isLocalPrivateHost(new URL(targetUrl).hostname)) {
+    if (!targetUrl.startsWith('data:text/html')) {
       event.preventDefault();
     }
   });
 
-  // Scoped proxy-only credential authentication handler (capped at 2 retries per URL/host)
-  const proxyAuthAttempts = new Map<string, number>();
-  profileWin.webContents.on('login', (event, details, authInfo, callback) => {
-    if (authInfo.isProxy && payload.proxy.username) {
-      event.preventDefault();
-      const attemptKey = `${details?.url || ''}:${authInfo.host || ''}:${authInfo.port || ''}`;
-      const count = (proxyAuthAttempts.get(attemptKey) || 0) + 1;
-      proxyAuthAttempts.set(attemptKey, count);
-      if (count > 2) {
-        callback();
-        return;
-      }
-      callback(payload.proxy.username, payload.proxy.password || '');
-    }
-  });
+  const rawStartUrl = String(payload.startUrl || '').trim();
+  const hasCustomStartUrl =
+    Boolean(rawStartUrl) &&
+    isSafeHttpUrl(rawStartUrl) &&
+    rawStartUrl.replace(/\/+$/, '') !== 'https://example.com' &&
+    !(payload.strictLeakGuard !== false && isLocalPrivateHost(new URL(rawStartUrl).hostname));
+  const safeStartUrl = hasCustomStartUrl ? rawStartUrl : 'nexa://home';
 
-  const safeStartUrl =
-    payload.startUrl && isSafeHttpUrl(payload.startUrl)
-      ? payload.startUrl
-      : 'https://example.com';
+  const controller: ProfileBrowserController = {
+    profileId: payload.id,
+    payload,
+    partition,
+    profileSession,
+    encodedProfile,
+    safeStartUrl,
+    hasCustomStartUrl,
+    win: profileWin,
+    tabs: [],
+    activeTabId: '',
+    attachedView: null,
+  };
 
-  profileWin.webContents.on(
-    'did-fail-load',
-    (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
-      if (!isMainFrame || errorCode === -3) return;
-      if (validatedURL && validatedURL.startsWith('data:')) return;
-      if (profileWin.isDestroyed()) return;
-      const errPage = buildErrorDataUrl(
-        payload,
-        validatedURL || safeStartUrl,
-        errorCode,
-        errorDescription,
-      );
-      void profileWin.loadURL(errPage).catch(() => {});
-    },
-  );
+  activeProfileControllers.set(payload.id, controller);
 
-  const navMenu = Menu.buildFromTemplate([
-    {
-      label: 'Navigate',
-      submenu: [
-        {
-          label: 'Back',
-          accelerator: 'Alt+Left',
-          click: () => {
-            if (profileWin.webContents.canGoBack?.()) profileWin.webContents.goBack?.();
-          },
-        },
-        {
-          label: 'Forward',
-          accelerator: 'Alt+Right',
-          click: () => {
-            if (profileWin.webContents.canGoForward?.()) profileWin.webContents.goForward?.();
-          },
-        },
-        {
-          label: 'Reload',
-          accelerator: 'CmdOrCtrl+R',
-          click: () => profileWin.webContents.reload?.(),
-        },
-        { type: 'separator' },
-        {
-          label: 'Open Start URL',
-          click: () => void profileWin.loadURL(safeStartUrl).catch(() => {}),
-        },
-        {
-          label: 'Check Proxy IP (ipinfo.io)',
-          click: () => void profileWin.loadURL('https://ipinfo.io/json').catch(() => {}),
-        },
-        {
-          label: 'Open Example.com',
-          click: () => void profileWin.loadURL('https://example.com').catch(() => {}),
-        },
-        { type: 'separator' },
-        {
-          label: 'Developer Tools',
-          accelerator: 'F12',
-          click: () => profileWin.webContents.openDevTools?.({ mode: 'detach' }),
-        },
-      ],
-    },
-  ]);
-  profileWin.setMenu?.(navMenu);
+  const syncBounds = () => syncActiveViewBounds(controller);
+  profileWin.on('resize', syncBounds);
+  profileWin.on('maximize', syncBounds);
+  profileWin.on('unmaximize', syncBounds);
+  profileWin.on('enter-full-screen', syncBounds);
+  profileWin.on('leave-full-screen', syncBounds);
 
   profileWin.on('closed', () => {
-    activeProfileWindows.delete(payload.id);
+    activeProfileControllers.delete(payload.id);
+    for (const tab of controller.tabs) {
+      try {
+        tab.view.webContents.close?.();
+      } catch {
+        // Ignore teardown errors
+      }
+    }
+    controller.tabs = [];
+    controller.attachedView = null;
     closeSocksBridge(partition);
   });
 
-  activeProfileWindows.set(payload.id, profileWin);
-  await profileWin.loadURL(buildConnectingDataUrl(payload, safeStartUrl)).catch(() => {});
+  await profileWin.loadURL(buildBrowserChromeDataUrl(payload)).catch(() => {});
   if (!profileWin.isDestroyed()) {
-    profileSession.preconnect?.({ url: safeStartUrl, numSockets: 2 });
-    void profileWin.loadURL(safeStartUrl).catch(() => {});
+    createProfileTab(controller, safeStartUrl, true);
   }
   return { ok: true, reused: false, partition };
 }
 
 async function dispatchHumanTyping(
-  win: BrowserWindow,
+  controller: ProfileBrowserController,
   text: string,
   options?: HumanTypingOptions,
 ) {
+  const activeTab = getActiveTab(controller);
+  const wc = activeTab?.view.webContents;
+  if (!wc || wc.isDestroyed?.()) return 0;
+
   const minDelay = Math.max(25, options?.minDelayMs ?? 65);
   const maxDelay = Math.max(minDelay + 15, options?.maxDelayMs ?? 155);
   const punctuationPause = Math.max(0, options?.punctuationPauseMs ?? 210);
   const typoRate = Math.min(0.1, Math.max(0, options?.typoCorrectionRate ?? 0.02));
   const adjacentChars = 'asdfghjklqwertyuiopzxcvbnm';
 
-  win.focus();
+  controller.win.focus();
   let typed = 0;
 
   for (const ch of text) {
-    if (win.isDestroyed()) break;
+    if (controller.win.isDestroyed() || wc.isDestroyed?.()) break;
 
     if (/[a-z]/i.test(ch) && Math.random() < typoRate) {
       const wrong = adjacentChars[Math.floor(Math.random() * adjacentChars.length)];
-      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: wrong });
-      win.webContents.sendInputEvent({ type: 'char', keyCode: wrong });
-      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: wrong });
+      wc.sendInputEvent({ type: 'keyDown', keyCode: wrong });
+      wc.sendInputEvent({ type: 'char', keyCode: wrong });
+      wc.sendInputEvent({ type: 'keyUp', keyCode: wrong });
       await sleep(randomBetween(minDelay + 40, maxDelay + 75));
-      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Backspace' });
-      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Backspace' });
+      wc.sendInputEvent({ type: 'keyDown', keyCode: 'Backspace' });
+      wc.sendInputEvent({ type: 'keyUp', keyCode: 'Backspace' });
       await sleep(randomBetween(minDelay, maxDelay));
     }
 
     if (ch === '\n') {
-      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
-      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
+      wc.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
+      wc.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
     } else {
-      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: ch });
-      win.webContents.sendInputEvent({ type: 'char', keyCode: ch });
-      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: ch });
+      wc.sendInputEvent({ type: 'keyDown', keyCode: ch });
+      wc.sendInputEvent({ type: 'char', keyCode: ch });
+      wc.sendInputEvent({ type: 'keyUp', keyCode: ch });
     }
 
     typed += 1;
@@ -1044,6 +1872,105 @@ if (!singleInstanceLock) {
   });
 
   app.whenReady().then(async () => {
+    ipcMain.on('nexa:chrome-ready', (_event, rawProfileId) => {
+      const controller = activeProfileControllers.get(String(rawProfileId || ''));
+      if (controller) {
+        syncActiveViewBounds(controller);
+        pushChromeState(controller);
+      }
+    });
+
+    ipcMain.on('nexa:chrome-action', (_event, rawAction) => {
+      const action = (rawAction || {}) as {
+        profileId?: string;
+        type?: string;
+        input?: string;
+        tabId?: string;
+      };
+      const controller = activeProfileControllers.get(String(action.profileId || ''));
+      if (!controller || controller.win.isDestroyed()) return;
+      const activeTab = getActiveTab(controller);
+
+      switch (action.type) {
+        case 'go': {
+          if (!activeTab) return;
+          const resolved = resolveOmniboxTarget(
+            String(action.input || ''),
+            controller.payload.strictLeakGuard,
+          );
+          if (!resolved) return;
+          if (resolved.kind === 'check') {
+            void runLiveProfileCheck(controller, activeTab);
+          } else if (resolved.kind === 'home') {
+            openStartPageInTab(controller, activeTab);
+          } else if (resolved.kind === 'blocked') {
+            const errPage = buildErrorDataUrl(
+              controller.payload,
+              String(action.input || ''),
+              -3,
+              resolved.reason,
+            );
+            void activeTab.view.webContents.loadURL(errPage).catch(() => {});
+          } else {
+            navigateTabToUrl(controller, activeTab, resolved.url);
+          }
+          break;
+        }
+        case 'back':
+          if (activeTab?.view.webContents.canGoBack?.()) {
+            activeTab.view.webContents.goBack?.();
+          }
+          break;
+        case 'forward':
+          if (activeTab?.view.webContents.canGoForward?.()) {
+            activeTab.view.webContents.goForward?.();
+          }
+          break;
+        case 'reload':
+          if (!activeTab) return;
+          if (activeTab.isInternalCheck) {
+            void runLiveProfileCheck(controller, activeTab);
+          } else if (activeTab.isStartPage) {
+            openStartPageInTab(controller, activeTab);
+          } else {
+            activeTab.view.webContents.reload?.();
+          }
+          break;
+        case 'stop':
+          activeTab?.view.webContents.stop?.();
+          break;
+        case 'home':
+          if (!activeTab) return;
+          if (controller.hasCustomStartUrl && isSafeHttpUrl(controller.safeStartUrl)) {
+            navigateTabToUrl(controller, activeTab, controller.safeStartUrl);
+          } else {
+            openStartPageInTab(controller, activeTab);
+          }
+          break;
+        case 'check':
+          if (activeTab) {
+            void runLiveProfileCheck(controller, activeTab);
+          }
+          break;
+        case 'newTab':
+          createProfileTab(controller, 'nexa://home', true);
+          break;
+        case 'switchTab':
+          if (action.tabId) {
+            activateProfileTab(controller, String(action.tabId));
+          }
+          break;
+        case 'closeTab':
+          if (action.tabId) {
+            closeProfileTab(controller, String(action.tabId));
+          }
+          break;
+        case 'devtools':
+          activeTab?.view.webContents.openDevTools?.({ mode: 'detach' });
+          break;
+      }
+    });
+
     ipcMain.handle('nexa:launch-profile', async (event, payload) => {
       const typedPayload = payload as DesktopProfilePayload;
       if (
@@ -1062,11 +1989,11 @@ if (!singleInstanceLock) {
     });
 
     ipcMain.handle('nexa:stop-profile', async (_event, profileId) => {
-      const win = activeProfileWindows.get(String(profileId));
-      if (win && !win.isDestroyed()) {
-        win.close();
+      const controller = activeProfileControllers.get(String(profileId));
+      if (controller && !controller.win.isDestroyed()) {
+        controller.win.close();
       }
-      activeProfileWindows.delete(String(profileId));
+      activeProfileControllers.delete(String(profileId));
       return { ok: true };
     });
 
@@ -1076,11 +2003,11 @@ if (!singleInstanceLock) {
       const rawPartition = String(arg.partitionKey || '').trim();
 
       if (profileId) {
-        const win = activeProfileWindows.get(profileId);
-        if (win && !win.isDestroyed()) {
-          win.close();
+        const controller = activeProfileControllers.get(profileId);
+        if (controller && !controller.win.isDestroyed()) {
+          controller.win.close();
         }
-        activeProfileWindows.delete(profileId);
+        activeProfileControllers.delete(profileId);
       }
 
       const safePartition = /^[a-zA-Z0-9:_-]{2,80}$/.test(rawPartition)
@@ -1122,7 +2049,7 @@ if (!singleInstanceLock) {
     });
 
     ipcMain.handle('nexa:active-partitions', () => {
-      return Array.from(activeProfileWindows.keys());
+      return Array.from(activeProfileControllers.keys());
     });
 
     ipcMain.handle('nexa:human-type', async (_event, rawArg) => {
@@ -1131,11 +2058,11 @@ if (!singleInstanceLock) {
         text?: string;
         options?: HumanTypingOptions;
       };
-      const win = activeProfileWindows.get(String(arg.profileId || ''));
-      if (!win || win.isDestroyed()) {
+      const controller = activeProfileControllers.get(String(arg.profileId || ''));
+      if (!controller || controller.win.isDestroyed()) {
         return { ok: false, error: 'Profile Chromium window is not currently running.' };
       }
-      const typedChars = await dispatchHumanTyping(win, String(arg.text || ''), arg.options);
+      const typedChars = await dispatchHumanTyping(controller, String(arg.text || ''), arg.options);
       return { ok: true, typedChars };
     });
 
@@ -1157,6 +2084,10 @@ if (!singleInstanceLock) {
 }
 
 app.on('will-quit', () => {
+  for (const controller of activeProfileControllers.values()) {
+    closeSocksBridge(controller.partition);
+  }
+  activeProfileControllers.clear();
   if (embeddedServerProcess && !embeddedServerProcess.killed) {
     embeddedServerProcess.kill();
     embeddedServerProcess = null;
