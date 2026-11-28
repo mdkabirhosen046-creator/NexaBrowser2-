@@ -2,10 +2,23 @@ import { webFrame } from 'electron';
 
 // Documented preload script injected into isolated Chromium profile windows.
 // Applies profile-scoped Navigator, Screen, Languages, WebGL, Canvas/Audio noise, and Geolocation alignment.
+function decodeBase64Utf8(b64: string): string {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new TextDecoder('utf-8').decode(bytes);
+}
+
+const isHttpPage =
+  typeof window !== 'undefined' &&
+  (window.location.protocol === 'http:' || window.location.protocol === 'https:');
+
 const arg = process.argv.find((item) => item.startsWith('--nexa-profile='));
-if (arg) {
+if (arg && isHttpPage) {
   try {
-    const raw = Buffer.from(arg.slice('--nexa-profile='.length), 'base64').toString('utf8');
+    const raw = decodeBase64Utf8(arg.slice('--nexa-profile='.length));
     const cfg = JSON.parse(raw) as {
       platform?: string;
       languages?: string[];

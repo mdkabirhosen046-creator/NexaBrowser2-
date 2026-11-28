@@ -1153,6 +1153,27 @@ export async function startServer() {
     res.json(getFullState());
   });
 
+  // Desktop-only decrypted proxy credentials for Electron session launch
+  app.get('/api/profiles/:id/proxy-credentials', requireAuth, (req, res) => {
+    const remoteIp = (req.ip || req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+    if (remoteIp && remoteIp !== '127.0.0.1' && remoteIp !== '::1') {
+      res.status(403).json({ error: 'Proxy credential lookup is restricted to local desktop runtime.' });
+      return;
+    }
+    const found = getProfileByIdWithSecret(req.params.id);
+    if (!found) {
+      res.status(404).json({ error: 'Profile not found.' });
+      return;
+    }
+    res.json({
+      mode: found.profile.proxy.mode,
+      host: found.profile.proxy.host,
+      port: found.profile.proxy.port,
+      username: found.profile.proxy.username || '',
+      password: found.proxyPasswordSecret || '',
+    });
+  });
+
   // Profile CRUD
   app.post('/api/profiles', requireAuth, (req, res) => {
     const body = req.body as Partial<BrowserProfile>;

@@ -44,6 +44,9 @@ declare module 'electron' {
     clearAuthCache?(): Promise<void>;
     clearHostResolverCache?(): Promise<void>;
     preconnect?(options: { url: string; numSockets?: number }): void;
+    cookies?: {
+      get(filter: { url?: string; name?: string }): Promise<Array<{ name: string; value: string }>>;
+    };
   }
 
   export const session: {
@@ -61,7 +64,9 @@ declare module 'electron' {
     restore(): void;
     on(event: string, listener: (...args: unknown[]) => void): void;
     once(event: string, listener: (...args: unknown[]) => void): void;
+    setMenu?(menu: unknown | null): void;
     webContents: {
+      session?: Session;
       setUserAgent(ua: string): void;
       setWebRTCIPHandlingPolicy(policy: string): void;
       setWindowOpenHandler(
@@ -71,6 +76,12 @@ declare module 'electron' {
         type: 'keyDown' | 'keyUp' | 'char';
         keyCode: string;
       }): void;
+      canGoBack?: () => boolean;
+      canGoForward?: () => boolean;
+      goBack?: () => void;
+      goForward?: () => void;
+      reload?: () => void;
+      openDevTools?: (options?: { mode?: string }) => void;
       on(
         event: 'will-navigate',
         listener: (event: { preventDefault(): void }, url: string) => void,
@@ -79,9 +90,19 @@ declare module 'electron' {
         event: 'login',
         listener: (
           event: { preventDefault(): void },
-          request: unknown,
+          request: { url?: string },
           authInfo: { isProxy?: boolean; host?: string; port?: number },
           callback: (username?: string, password?: string) => void,
+        ) => void,
+      ): void;
+      on(
+        event: 'did-fail-load',
+        listener: (
+          event: unknown,
+          errorCode: number,
+          errorDescription: string,
+          validatedURL: string,
+          isMainFrame: boolean,
         ) => void,
       ): void;
       on(event: string, listener: (...args: unknown[]) => void): void;
@@ -105,8 +126,18 @@ declare module 'electron' {
     getPrimaryDisplay(): { workAreaSize: { width: number; height: number } };
   };
 
+  export const Menu: {
+    buildFromTemplate(template: Array<Record<string, unknown>>): unknown;
+  };
+
   export const ipcMain: {
-    handle(channel: string, listener: (event: unknown, ...args: unknown[]) => unknown): void;
+    handle(
+      channel: string,
+      listener: (
+        event: { sender?: { session?: Session } },
+        ...args: unknown[]
+      ) => unknown,
+    ): void;
   };
 
   export const contextBridge: {

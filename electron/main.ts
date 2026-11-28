@@ -4,7 +4,7 @@ import net from 'net';
 import path from 'path';
 import { spawn, type ChildProcess } from 'child_process';
 import { pathToFileURL } from 'url';
-import { app, BrowserWindow, dialog, ipcMain, screen, session } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, screen, session } from 'electron';
 
 const currentDir = __dirname;
 
@@ -62,6 +62,7 @@ interface DesktopProfilePayload {
 const activeProfileWindows = new Map<string, BrowserWindow>();
 const configuredPartitions = new Set<string>();
 const partitionPolicies = new Map<string, DesktopProfilePayload>();
+const activeSocksBridges = new Map<string, net.Server>();
 let controlWindow: BrowserWindow | null = null;
 let embeddedServerProcess: ChildProcess | null = null;
 let activeServerUrl = process.env.NEXA_SERVER_URL || 'http://127.0.0.1:3000';
@@ -369,6 +370,365 @@ function createControlWindow(targetUrl = activeServerUrl) {
   void controlWindow.loadURL(targetUrl);
 }
 
+function escapeHtml(input: string): string {
+  return String(input || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildConnectingDataUrl(payload: DesktopProfilePayload, targetUrl: string): string {
+  const proxyLabel =
+    payload.proxy.mode !== 'direct' && payload.proxy.host && payload.proxy.port
+      ? `${payload.proxy.mode.toUpperCase()} ${payload.proxy.host}:${payload.proxy.port}`
+      : 'Direct Connection';
+  const html = `<!doctype html>
+<html><head><meta charset="utf-8"><title>Connecting — ${escapeHtml(payload.name)}</title>
+<style>
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b1120;color:#e2e8f0;font-family:system-ui,-apple-system,Segoe UI,sans-serif}
+  .card{max-width:460px;width:90%;padding:28px;border-radius:16px;background:#111827;border:1px solid #1e293b;box-shadow:0 20px 50px rgba(0,0,0,.45)}
+  .row{display:flex;align-items:center;gap:12px;margin-bottom:12px}
+  .spin{width:18px;height:18px;border:2.5px solid #334155;border-top-color:#3b82f6;border-radius:50%;animation:s .8s linear infinite}
+  @keyframes s{to{transform:rotate(360deg)}}
+  h1{font-size:15px;margin:0;font-weight:600;color:#f8fafc}
+  p{font-size:12.5px;margin:6px 0;color:#94a3b8;word-break:break-all}
+  .badge{display:inline-block;margin-top:8px;padding:4px 10px;border-radius:6px;background:#1e293b;color:#93c5fd;font-family:monospace;font-size:11.5px}
+</style></head>
+<body><div class="card">
+  <div class="row"><div class="spin"></div><h1>Opening ${escapeHtml(payload.name)} (${escapeHtml(payload.id)})</h1></div>
+  <p>Loading ${escapeHtml(targetUrl)}</p>
+  <div class="badge">${escapeHtml(proxyLabel)}</div>
+</div></body></html>`;
+  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+}
+
+function buildErrorDataUrl(
+  payload: DesktopProfilePayload,
+  failedUrl: string,
+  errorCode: number,
+  errorDescription: string,
+): string {
+  const proxyLabel =
+    payload.proxy.mode !== 'direct' && payload.proxy.host && payload.proxy.port
+      ? `${payload.proxy.mode.toUpperCase()} ${payload.proxy.host}:${payload.proxy.port}${
+          payload.proxy.username ? ` (user: ${payload.proxy.username})` : ''
+        }`
+      : 'Direct (No Proxy)';
+  const html = `<!doctype html>
+<html><head><meta charset="utf-8"><title>Connection Issue — ${escapeHtml(payload.name)}</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b1120;color:#e2e8f0;font-family:system-ui,-apple-system,Segoe UI,sans-serif;padding:20px}
+  .card{max-width:560px;width:100%;padding:28px;border-radius:16px;background:#111827;border:1px solid #334155;box-shadow:0 24px 60px rgba(0,0,0,.5)}
+  h1{font-size:17px;margin:0 0 8px;color:#fca5a5}
+  p{font-size:13px;line-height:1.5;color:#cbd5e1;margin:6px 0}
+  .meta{margin:14px 0;padding:12px;border-radius:10px;background:#0f172a;border:1px solid #1e293b;font-family:monospace;font-size:12px;color:#93c5fd;word-break:break-all}
+  form{display:flex;gap:8px;margin-top:16px}
+  input{flex:1;padding:9px 12px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#f8fafc;font-size:13px}
+  button{padding:9px 16px;border-radius:8px;border:0;background:#2563eb;color:#fff;font-weight:600;font-size:13px;cursor:pointer}
+  button:hover{background:#1d4ed8}
+  .links{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+  a{padding:6px 10px;border-radius:6px;background:#1e293b;color:#cbd5e1;text-decoration:none;font-size:12px}
+  a:hover{background:#334155;color:#fff}
+</style></head>
+<body><div class="card">
+  <h1>Unable to load page (${escapeHtml(errorDescription || `Error ${errorCode}`)})</h1>
+  <p>The isolated Chromium session could not reach the target URL. Check that your proxy is online and credentials are correct, or try opening another URL below.</p>
+  <div class="meta">
+    <div><strong>Profile:</strong> ${escapeHtml(payload.name)} (${escapeHtml(payload.id)})</div>
+    <div><strong>Proxy:</strong> ${escapeHtml(proxyLabel)}</div>
+    <div><strong>URL:</strong> ${escapeHtml(failedUrl)}</div>
+    <div><strong>Code:</strong> ${errorCode}</div>
+  </div>
+  <form onsubmit="event.preventDefault();var u=document.getElementById('u').value.trim();if(u){if(!/^https?:\\/\\//i.test(u))u='https://'+u;window.location.href=u;}">
+    <input id="u" type="text" value="${escapeHtml(failedUrl)}" placeholder="https://example.com" />
+    <button type="submit">Go / Retry</button>
+  </form>
+  <div class="links">
+    <a href="${escapeHtml(failedUrl)}">Retry Current URL</a>
+    <a href="https://ipinfo.io/json">Check Proxy IP</a>
+    <a href="https://httpbin.org/anything">HTTPBin Echo</a>
+    <a href="https://example.com">Example.com</a>
+  </div>
+</div></body></html>`;
+  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+}
+
+async function fetchProfileProxyCredentials(
+  profileId: string,
+  sender?: { session?: { cookies?: { get(filter: { url?: string; name?: string }): Promise<Array<{ name: string; value: string }>> } } },
+): Promise<{ username: string; password: string } | null> {
+  try {
+    const cookieSession = sender?.session || session.fromPartition('default');
+    const cookies = (await cookieSession?.cookies?.get({ url: activeServerUrl })) || [];
+    const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+    if (!cookieHeader) return null;
+
+    return await new Promise((resolve) => {
+      const target = new URL(`/api/profiles/${encodeURIComponent(profileId)}/proxy-credentials`, activeServerUrl);
+      const req = http.get(
+        {
+          hostname: target.hostname,
+          port: target.port,
+          path: target.pathname,
+          headers: { Cookie: cookieHeader },
+          timeout: 3000,
+        },
+        (res) => {
+          if (res.statusCode !== 200) {
+            res.resume();
+            resolve(null);
+            return;
+          }
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(c));
+          res.on('end', () => {
+            try {
+              const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+                username?: string;
+                password?: string;
+              };
+              resolve({
+                username: String(parsed.username || ''),
+                password: String(parsed.password || ''),
+              });
+            } catch {
+              resolve(null);
+            }
+          });
+        },
+      );
+      req.on('error', () => resolve(null));
+      req.on('timeout', () => {
+        req.destroy();
+        resolve(null);
+      });
+    });
+  } catch {
+    return null;
+  }
+}
+
+function closeSocksBridge(partition: string): void {
+  const existing = activeSocksBridges.get(partition);
+  if (existing) {
+    try {
+      existing.close();
+    } catch {
+      // Ignore close errors
+    }
+    activeSocksBridges.delete(partition);
+  }
+}
+
+function openSocks5RawSocket(
+  socksHost: string,
+  socksPort: number,
+  username: string,
+  password: string,
+  targetHost: string,
+  targetPort: number,
+): Promise<{ socket: net.Socket; extraHead: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const sock = net.connect({ host: socksHost, port: socksPort });
+    sock.setNoDelay(true);
+    let settled = false;
+    let buf = Buffer.alloc(0);
+    let stage: 'greet' | 'auth' | 'connect' = 'greet';
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.destroy();
+      reject(err);
+    };
+
+    const timer = setTimeout(() => fail(new Error('SOCKS5 handshake timed out')), 12000);
+    sock.once('error', fail);
+
+    const sendConnect = () => {
+      stage = 'connect';
+      const hostBuf = Buffer.from(targetHost, 'utf8');
+      const portBuf = Buffer.alloc(2);
+      portBuf.writeUInt16BE(targetPort, 0);
+      sock.write(Buffer.concat([Buffer.from([0x05, 0x01, 0x00, 0x03, hostBuf.length]), hostBuf, portBuf]));
+    };
+
+    sock.once('connect', () => {
+      const methods = username ? Buffer.from([0x05, 0x02, 0x00, 0x02]) : Buffer.from([0x05, 0x01, 0x00]);
+      sock.write(methods);
+    });
+
+    const onData = (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (stage === 'greet') {
+        if (buf.length < 2) return;
+        const ver = buf[0];
+        const method = buf[1];
+        buf = buf.subarray(2);
+        if (ver !== 0x05 || method === 0xff) {
+          fail(new Error('SOCKS5 method negotiation failed'));
+          return;
+        }
+        if (method === 0x02) {
+          stage = 'auth';
+          const uBuf = Buffer.from(username, 'utf8');
+          const pBuf = Buffer.from(password, 'utf8');
+          sock.write(Buffer.concat([Buffer.from([0x01, uBuf.length]), uBuf, Buffer.from([pBuf.length]), pBuf]));
+        } else {
+          sendConnect();
+        }
+      }
+      if (stage === 'auth') {
+        if (buf.length < 2) return;
+        const status = buf[1];
+        buf = buf.subarray(2);
+        if (status !== 0x00) {
+          fail(new Error('SOCKS5 authentication rejected'));
+          return;
+        }
+        sendConnect();
+      }
+      if (stage === 'connect') {
+        if (buf.length < 4) return;
+        if (buf[0] !== 0x05 || buf[1] !== 0x00) {
+          fail(new Error(`SOCKS5 connect refused (code ${buf[1]})`));
+          return;
+        }
+        const atyp = buf[3];
+        let needed = 0;
+        if (atyp === 0x01) needed = 10;
+        else if (atyp === 0x04) needed = 22;
+        else if (atyp === 0x03) {
+          if (buf.length < 5) return;
+          needed = 7 + buf[4];
+        } else {
+          fail(new Error(`Unsupported SOCKS5 address type ${atyp}`));
+          return;
+        }
+        if (buf.length < needed) return;
+        const extraHead = buf.subarray(needed);
+        sock.removeListener('data', onData);
+        sock.removeListener('error', fail);
+        clearTimeout(timer);
+        settled = true;
+        resolve({ socket: sock, extraHead });
+      }
+    };
+
+    sock.on('data', onData);
+  });
+}
+
+function createSocks5HttpBridge(
+  socksHost: string,
+  socksPort: number,
+  username: string,
+  password: string,
+): Promise<{ server: net.Server; port: number }> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer((clientSock) => {
+      clientSock.setNoDelay(true);
+      let headBuf = Buffer.alloc(0);
+
+      const onClientData = async (chunk: Buffer) => {
+        headBuf = Buffer.concat([headBuf, chunk]);
+        const headerEnd = headBuf.indexOf('\r\n\r\n');
+        if (headerEnd === -1) {
+          if (headBuf.length > 32768) clientSock.destroy();
+          return;
+        }
+        clientSock.removeListener('data', onClientData);
+        const headerText = headBuf.subarray(0, headerEnd).toString('utf8');
+        const remainder = headBuf.subarray(headerEnd + 4);
+        const lines = headerText.split('\r\n');
+        const [method = '', target = '', version = 'HTTP/1.1'] = (lines[0] || '').split(' ');
+
+        let targetHost = '';
+        let targetPort = 80;
+        let forwardHead = '';
+
+        if (method.toUpperCase() === 'CONNECT') {
+          const lastColon = target.lastIndexOf(':');
+          targetHost = lastColon > -1 ? target.slice(0, lastColon).replace(/^\[|\]$/g, '') : target;
+          targetPort = lastColon > -1 ? Number(target.slice(lastColon + 1)) || 443 : 443;
+        } else {
+          try {
+            const parsed = new URL(target);
+            targetHost = parsed.hostname;
+            targetPort = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
+            const relPath = `${parsed.pathname || '/'}${parsed.search || ''}`;
+            const filteredHeaders = lines
+              .slice(1)
+              .filter((l) => !/^proxy-connection:/i.test(l) && !/^proxy-authorization:/i.test(l));
+            forwardHead = `${method} ${relPath} ${version}\r\n${filteredHeaders.join('\r\n')}\r\n\r\n`;
+          } catch {
+            clientSock.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+            return;
+          }
+        }
+
+        if (!targetHost) {
+          clientSock.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+          return;
+        }
+
+        try {
+          const { socket: upstream, extraHead } = await openSocks5RawSocket(
+            socksHost,
+            socksPort,
+            username,
+            password,
+            targetHost,
+            targetPort,
+          );
+
+          if (clientSock.destroyed) {
+            upstream.destroy();
+            return;
+          }
+
+          if (method.toUpperCase() === 'CONNECT') {
+            clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+          } else if (forwardHead) {
+            upstream.write(forwardHead);
+          }
+
+          if (remainder.length > 0) upstream.write(remainder);
+          if (extraHead.length > 0) clientSock.write(extraHead);
+
+          clientSock.pipe(upstream);
+          upstream.pipe(clientSock);
+          clientSock.on('error', () => upstream.destroy());
+          upstream.on('error', () => clientSock.destroy());
+        } catch {
+          if (!clientSock.destroyed) {
+            clientSock.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+          }
+        }
+      };
+
+      clientSock.on('data', onClientData);
+      clientSock.on('error', () => {});
+    });
+
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      if (!port) {
+        server.close();
+        reject(new Error('Failed to bind local SOCKS5 bridge port.'));
+        return;
+      }
+      resolve({ server, port });
+    });
+  });
+}
+
 async function launchIsolatedChromiumProfile(payload: DesktopProfilePayload) {
   const existing = activeProfileWindows.get(payload.id);
   if (existing && !existing.isDestroyed()) {
@@ -381,14 +741,34 @@ async function launchIsolatedChromiumProfile(payload: DesktopProfilePayload) {
   const partition = payload.partitionKey || `persist:${payload.id.toLowerCase()}`;
   const profileSession = session.fromPartition(partition, { cache: true });
   partitionPolicies.set(partition, payload);
+  closeSocksBridge(partition);
 
   // Configure isolated proxy rules for this profile's session only
   if (payload.proxy.mode !== 'direct' && payload.proxy.host && payload.proxy.port) {
-    const scheme = payload.proxy.mode === 'socks5' ? 'socks5' : payload.proxy.mode === 'https' ? 'https' : 'http';
-    await profileSession.setProxy({
-      proxyRules: `${scheme}://${payload.proxy.host}:${payload.proxy.port}`,
-      proxyBypassRules: '<local>',
-    });
+    if (payload.proxy.mode === 'socks5' && (payload.proxy.username || payload.proxy.password)) {
+      const bridge = await createSocks5HttpBridge(
+        payload.proxy.host,
+        payload.proxy.port,
+        payload.proxy.username || '',
+        payload.proxy.password || '',
+      );
+      activeSocksBridges.set(partition, bridge.server);
+      await profileSession.setProxy({
+        proxyRules: `http://127.0.0.1:${bridge.port}`,
+        proxyBypassRules: '<local>',
+      });
+    } else {
+      const scheme =
+        payload.proxy.mode === 'socks5'
+          ? 'socks5'
+          : payload.proxy.mode === 'https'
+            ? 'https'
+            : 'http';
+      await profileSession.setProxy({
+        proxyRules: `${scheme}://${payload.proxy.host}:${payload.proxy.port}`,
+        proxyBypassRules: '<local>',
+      });
+    }
   } else {
     await profileSession.setProxy({ proxyRules: 'direct://' });
   }
@@ -452,11 +832,16 @@ async function launchIsolatedChromiumProfile(payload: DesktopProfilePayload) {
     'utf8',
   ).toString('base64');
 
+  const workArea = screen.getPrimaryDisplay().workAreaSize;
+  const winW = Math.min(Math.max(payload.screenWidth || 1280, 480), workArea.width - 20);
+  const winH = Math.min(Math.max(payload.screenHeight || 800, 520), workArea.height - 20);
+
   const profileWin = new BrowserWindow({
-    width: Math.min(Math.max(payload.screenWidth || 1280, 400), 1920),
-    height: Math.min(Math.max(payload.screenHeight || 800, 500), 1200),
+    width: winW,
+    height: winH,
+    center: true,
     title: `${payload.name} (${payload.id}) — NexaBrowser`,
-    backgroundColor: '#ffffff',
+    backgroundColor: '#0b1120',
     webPreferences: {
       partition,
       preload: resolvePreloadScript('profile-preload'),
@@ -499,25 +884,101 @@ async function launchIsolatedChromiumProfile(payload: DesktopProfilePayload) {
     }
   });
 
-  // Scoped proxy-only credential authentication handler
-  profileWin.webContents.on('login', (event, _details, authInfo, callback) => {
+  // Scoped proxy-only credential authentication handler (capped at 2 retries per URL/host)
+  const proxyAuthAttempts = new Map<string, number>();
+  profileWin.webContents.on('login', (event, details, authInfo, callback) => {
     if (authInfo.isProxy && payload.proxy.username) {
       event.preventDefault();
+      const attemptKey = `${details?.url || ''}:${authInfo.host || ''}:${authInfo.port || ''}`;
+      const count = (proxyAuthAttempts.get(attemptKey) || 0) + 1;
+      proxyAuthAttempts.set(attemptKey, count);
+      if (count > 2) {
+        callback();
+        return;
+      }
       callback(payload.proxy.username, payload.proxy.password || '');
     }
-  });
-
-  profileWin.on('closed', () => {
-    activeProfileWindows.delete(payload.id);
   });
 
   const safeStartUrl =
     payload.startUrl && isSafeHttpUrl(payload.startUrl)
       ? payload.startUrl
       : 'https://example.com';
+
+  profileWin.webContents.on(
+    'did-fail-load',
+    (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      if (!isMainFrame || errorCode === -3) return;
+      if (validatedURL && validatedURL.startsWith('data:')) return;
+      if (profileWin.isDestroyed()) return;
+      const errPage = buildErrorDataUrl(
+        payload,
+        validatedURL || safeStartUrl,
+        errorCode,
+        errorDescription,
+      );
+      void profileWin.loadURL(errPage).catch(() => {});
+    },
+  );
+
+  const navMenu = Menu.buildFromTemplate([
+    {
+      label: 'Navigate',
+      submenu: [
+        {
+          label: 'Back',
+          accelerator: 'Alt+Left',
+          click: () => {
+            if (profileWin.webContents.canGoBack?.()) profileWin.webContents.goBack?.();
+          },
+        },
+        {
+          label: 'Forward',
+          accelerator: 'Alt+Right',
+          click: () => {
+            if (profileWin.webContents.canGoForward?.()) profileWin.webContents.goForward?.();
+          },
+        },
+        {
+          label: 'Reload',
+          accelerator: 'CmdOrCtrl+R',
+          click: () => profileWin.webContents.reload?.(),
+        },
+        { type: 'separator' },
+        {
+          label: 'Open Start URL',
+          click: () => void profileWin.loadURL(safeStartUrl).catch(() => {}),
+        },
+        {
+          label: 'Check Proxy IP (ipinfo.io)',
+          click: () => void profileWin.loadURL('https://ipinfo.io/json').catch(() => {}),
+        },
+        {
+          label: 'Open Example.com',
+          click: () => void profileWin.loadURL('https://example.com').catch(() => {}),
+        },
+        { type: 'separator' },
+        {
+          label: 'Developer Tools',
+          accelerator: 'F12',
+          click: () => profileWin.webContents.openDevTools?.({ mode: 'detach' }),
+        },
+      ],
+    },
+  ]);
+  profileWin.setMenu?.(navMenu);
+
+  profileWin.on('closed', () => {
+    activeProfileWindows.delete(payload.id);
+    closeSocksBridge(partition);
+  });
+
   activeProfileWindows.set(payload.id, profileWin);
-  profileSession.preconnect?.({ url: safeStartUrl, numSockets: 2 });
-  void profileWin.loadURL(safeStartUrl).catch(() => {});
+  await profileWin.loadURL(buildConnectingDataUrl(payload, safeStartUrl)).catch(() => {});
+  if (!profileWin.isDestroyed()) {
+    profileSession.preconnect?.({ url: safeStartUrl, numSockets: 2 });
+    void profileWin.loadURL(safeStartUrl).catch(() => {});
+  }
   return { ok: true, reused: false, partition };
 }
 
@@ -583,8 +1044,21 @@ if (!singleInstanceLock) {
   });
 
   app.whenReady().then(async () => {
-    ipcMain.handle('nexa:launch-profile', async (_event, payload) => {
-      return launchIsolatedChromiumProfile(payload as DesktopProfilePayload);
+    ipcMain.handle('nexa:launch-profile', async (event, payload) => {
+      const typedPayload = payload as DesktopProfilePayload;
+      if (
+        typedPayload?.id &&
+        typedPayload.proxy &&
+        typedPayload.proxy.mode !== 'direct' &&
+        !typedPayload.proxy.password
+      ) {
+        const creds = await fetchProfileProxyCredentials(typedPayload.id, event?.sender);
+        if (creds) {
+          typedPayload.proxy.username = creds.username || typedPayload.proxy.username;
+          typedPayload.proxy.password = creds.password || '';
+        }
+      }
+      return launchIsolatedChromiumProfile(typedPayload);
     });
 
     ipcMain.handle('nexa:stop-profile', async (_event, profileId) => {
