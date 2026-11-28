@@ -1,0 +1,6 @@
+{
+  "name": "NexaBrowser",
+  "description": "Professional multi-profile desktop browser management console with isolated Chromium session config, SQLite persistence, proxy testing, and dual light/dark theme.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

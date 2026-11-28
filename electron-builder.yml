@@ -1,0 +1,42 @@
+appId: com.nexabrowser.desktop
+productName: NexaBrowser
+copyright: Copyright © 2026 NexaBrowser
+npmRebuild: false
+forceCodeSigning: false
+publish: null
+directories:
+  output: release
+asar: true
+asarUnpack:
+  - dist/**/*
+  - dist-server/**/*
+  - db/**/*
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - dist-server/**/*
+  - db/schema.sql
+  - package.json
+  - "!node_modules/**/*"
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  artifactName: NexaBrowser-Setup-${version}-${arch}.exe
+portable:
+  artifactName: NexaBrowser-Portable-${version}-${arch}.exe
+mac:
+  target:
+    - dmg
+linux:
+  target:
+    - AppImage

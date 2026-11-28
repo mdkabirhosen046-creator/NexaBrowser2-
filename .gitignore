@@ -1,0 +1,12 @@
+node_modules/
+build/
+dist/
+dist-electron/
+dist-server/
+release/
+data/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
